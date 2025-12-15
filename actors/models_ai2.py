@@ -20,6 +20,7 @@ class ModelsAI2:
     - 各モデルごとに status / error / traceback / call_kwargs を必ず残す
     - persona(JSON) の llm_request_defaults をモデル呼び出しに反映できる
     - error_code / error_brief をできるだけ抽出して残す
+    - ★追加：Responses系で非対応の kwargs をモデル別にサニタイズ
     """
 
     def __init__(
@@ -29,14 +30,12 @@ class ModelsAI2:
         enabled_models: Optional[List[str]] = None,
         persona: Any = None,
         state: Optional[Dict[str, Any]] = None,
-        **_kwargs: Any,  # ← 将来/他箇所からの余計な引数を全部吸う（落ちない）
+        **_kwargs: Any,
     ) -> None:
         self.llm_manager = llm_manager
         self.persona = persona
         self.state: Dict[str, Any] = state if isinstance(state, dict) else {}
 
-        # enabled_models を「固定したい場合のみ」保持。
-        # None の場合は collect() 毎に llm_manager 側の enabled を読み直す。
         self._enabled_models_override: Optional[List[str]] = (
             list(enabled_models) if enabled_models is not None else None
         )
@@ -81,11 +80,6 @@ class ModelsAI2:
         model_name: str,
         model_props: Dict[str, Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """
-        persona.raw["llm_request_defaults"]["gpt52"] = {...} を想定。
-
-        model_name 直指定が無ければ、props.extra.model_family で拾う余地も残す。
-        """
         p = self.persona
         if p is None:
             return {}
@@ -98,12 +92,11 @@ class ModelsAI2:
         if not isinstance(defs, dict):
             return {}
 
-        # 1) モデル名キー直指定（gpt52 など）
         d = defs.get(model_name)
         if isinstance(d, dict):
             return dict(d)
 
-        # 2) フォールバック：family 指定（将来用）
+        # family fallback（将来用）
         try:
             extra = (model_props.get(model_name) or {}).get("extra") or {}
             fam = extra.get("model_family")
@@ -117,14 +110,9 @@ class ModelsAI2:
         return {}
 
     # ---------------------------------------
-    # enabled_models の解決（ここが今回の肝）
+    # enabled_models の解決
     # ---------------------------------------
     def _resolve_enabled_models(self, model_props: Dict[str, Dict[str, Any]]) -> List[str]:
-        """
-        enabled_models を決める。
-        - override があればそれを使う（固定）
-        - 無ければ llm_manager の model_props の enabled を毎回参照（追従）
-        """
         if self._enabled_models_override is not None:
             return list(self._enabled_models_override)
 
@@ -134,35 +122,52 @@ class ModelsAI2:
                 if props.get("enabled", True):
                     enabled.append(name)
             except Exception:
-                # props が壊れてても落とさない
                 enabled.append(name)
         return enabled
 
     # ---------------------------------------
-    # 例外から error_code / error_brief を雑にでも抜く
+    # ★追加：モデル別 kwargs サニタイズ
+    # ---------------------------------------
+    @staticmethod
+    def _sanitize_call_kwargs(model_name: str, call_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Responses API 系で弾かれがちなパラメータを落とす。
+        今回のログから gpt52 は temperature 非対応が確定しているので、最低限そこを防ぐ。
+
+        ※将来、LLMManager 側で吸収できるようになったらここは薄くしてOK。
+        """
+        out = dict(call_kwargs or {})
+
+        # gpt52（OpenAI Responses 経由）: temperature が 400 になる
+        if model_name == "gpt52":
+            for k in ("temperature", "top_p", "presence_penalty", "frequency_penalty"):
+                if k in out:
+                    out.pop(k, None)
+
+        # None は落とす（「指定なし」として送らない）
+        for k in list(out.keys()):
+            if out[k] is None:
+                out.pop(k, None)
+
+        return out
+
+    # ---------------------------------------
+    # 例外から error_code / error_brief を抽出
     # ---------------------------------------
     @staticmethod
     def _extract_error_fields(e: Exception) -> tuple[Optional[str], Optional[str]]:
-        """
-        いろんな例外型に耐えるため、存在しそうな属性を順番に拾う。
-        - error_code: 数値/文字列どちらでもOK（最終的に str）
-        - error_brief: 一行の短文
-        """
         code: Optional[str] = None
         brief: Optional[str] = None
 
-        # 1) よくある属性
         for attr in ("status_code", "code", "error_code"):
             v = getattr(e, attr, None)
             if v is not None and str(v).strip():
                 code = str(v).strip()
                 break
 
-        # 2) response / body っぽいもの
         for attr in ("response", "body", "data"):
             v = getattr(e, attr, None)
             if isinstance(v, dict):
-                # OpenRouter等でありがち
                 c2 = v.get("code") or v.get("error_code") or v.get("status")
                 m2 = v.get("message") or v.get("error") or v.get("detail")
                 if code is None and c2 is not None:
@@ -171,7 +176,6 @@ class ModelsAI2:
                     brief = str(m2).strip()
                 break
 
-        # 3) 文字列から拾う（最後の手段）
         s = str(e).strip()
         if not brief and s:
             brief = s.splitlines()[0][:300]
@@ -188,7 +192,7 @@ class ModelsAI2:
         mode_current: str = "normal",
         emotion_override: Optional[Dict[str, Any]] = None,
         reply_length_mode: str = "auto",
-        enabled_models: Optional[List[str]] = None,  # ← 呼び出し側で一時的に上書きも可能
+        enabled_models: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
 
@@ -201,7 +205,6 @@ class ModelsAI2:
             }
             return results
 
-        # collect() のたびに最新の props を読む（AI Manager 変更追従のため）
         try:
             model_props: Dict[str, Dict[str, Any]] = self.llm_manager.get_model_props()
         except Exception as e:
@@ -213,13 +216,11 @@ class ModelsAI2:
             }
             return results
 
-        # enabled_models の決定
         if enabled_models is not None:
             target_models = list(enabled_models)
         else:
             target_models = self._resolve_enabled_models(model_props)
 
-        # メタ（デバッグ用）
         results["_meta"] = {
             "status": "ok",
             "enabled_models": list(target_models),
@@ -237,7 +238,6 @@ class ModelsAI2:
             return results
 
         for model_name in target_models:
-            # LLMManager にそのモデルが存在するかの最小チェック
             if model_name not in model_props:
                 results[model_name] = {
                     "status": "error",
@@ -256,7 +256,7 @@ class ModelsAI2:
                 continue
 
             persona_defaults = self._get_persona_call_defaults(model_name, model_props)
-            call_kwargs: Dict[str, Any] = dict(persona_defaults)
+            call_kwargs = self._sanitize_call_kwargs(model_name, dict(persona_defaults))
 
             try:
                 completion: CompletionType = self.llm_manager.chat(
