@@ -50,7 +50,8 @@ class AnswerTalker:
         self.persona_ai = PersonaAI(persona_id=getattr(persona, "char_id", "default"))
 
         # ★ここが変更：persona を渡す
-        self.models_ai = ModelsAI2(self.llm_manager, persona=self.persona)
+        # self.models_ai = ModelsAI2(self.llm_manager, persona=self.persona)
+        self.models_ai = ModelsAI2(self.llm_manager, persona=self.persona, state=self.state)
 
         self.emotion_ai = EmotionAI(self.llm_manager, model_name="gpt51")
         self.scene_ai = SceneAI(state=self.state)
