@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple, Union, Mapping
+from typing import Any, Dict, List, Optional, Tuple, Union
 import traceback
+
+import streamlit as st
 
 from llm.llm_manager import LLMManager
 
@@ -14,10 +16,9 @@ class ModelsAI2:
     複数 LLM から一斉に回答案を集めるためのクラス（デバッグ強化版）。
 
     ★ 方針
-    - 例外が出ても「models が空」になることを絶対に防ぐ
-    - 各モデルごとに status / error / traceback を必ず残す
-    - Persona(JSON)の llm_request_defaults をモデル呼び出しに反映できるようにする
-    - UI(AIManager)での enabled_models 変更に追従する（同期ズレを潰す）
+    - Round0 でも enabled_models が古いままになる事故を防ぐ
+    - 毎回 collect() 冒頭で LLMManager の最新状態を同期
+    - Streamlit 上に「呼ばれているかどうか」を必ず可視化
     """
 
     def __init__(
@@ -26,26 +27,32 @@ class ModelsAI2:
         *,
         enabled_models: Optional[List[str]] = None,
         persona: Any = None,
-        state: Optional[Mapping[str, Any]] = None,  # ★追加: session_state等
     ) -> None:
         self.llm_manager = llm_manager
         self.persona = persona
-        self.state = state
 
-        # ※これらは collect() のたびに refresh する（初期値は保険）
+        # 初期値（※ collect() 冒頭で必ず再同期される）
         self.model_props: Dict[str, Dict[str, Any]] = llm_manager.get_model_props()
-        self._enabled_models_override: Optional[List[str]] = list(enabled_models) if enabled_models else None
 
+        if enabled_models is not None:
+            self.enabled_models = list(enabled_models)
+        else:
+            self.enabled_models = [
+                name for name, props in self.model_props.items()
+                if props.get("enabled", True)
+            ]
+
+    # ---------------------------------------
+    # 内部ヘルパ：LLM からの戻り値を正規化
+    # ---------------------------------------
     @staticmethod
     def _normalize_completion(completion: CompletionType) -> Dict[str, Any]:
         text: str = ""
         usage: Any = None
         raw: Any = None
-    
+
         if isinstance(completion, dict):
             raw = completion
-    
-            # 1) まず簡易キー
             text = (
                 completion.get("text")
                 or completion.get("content")
@@ -53,55 +60,27 @@ class ModelsAI2:
                 or ""
             )
             usage = completion.get("usage")
-    
-            # 2) OpenAI/OpenRouter互換: choices[0].message.content
-            if not text:
-                try:
-                    choices = completion.get("choices")
-                    if isinstance(choices, list) and choices:
-                        c0 = choices[0] or {}
-                        if isinstance(c0, dict):
-                            msg = c0.get("message")
-                            if isinstance(msg, dict):
-                                text = msg.get("content") or ""
-                            if not text:
-                                # まれに choices[0].text 形式
-                                text = c0.get("text") or ""
-                except Exception:
-                    pass
-    
-            # 3) さらに保険（providerによっては data/output など）
-            if not text:
-                for k in ("output", "data", "result", "response"):
-                    v = completion.get(k)
-                    if isinstance(v, str) and v.strip():
-                        text = v
-                        break
-    
+
         elif isinstance(completion, (tuple, list)):
             raw = {"raw_tuple": completion}
             if completion:
                 text = str(completion[0] or "")
             if len(completion) >= 2:
                 usage = completion[1]
-    
+
         else:
             raw = {"raw": completion}
             text = "" if completion is None else str(completion)
-    
+
         return {"text": text, "usage": usage, "raw": raw}
 
     # ---------------------------------------
-    # 内部ヘルパ：Persona defaults を取り出す
+    # 内部ヘルパ：Persona defaults
     # ---------------------------------------
     def _get_persona_call_defaults(self, model_name: str) -> Dict[str, Any]:
         """
-        persona JSON の llm_request_defaults を、対象モデル名で引いて返す。
-
-        想定:
-          persona.raw["llm_request_defaults"]["gpt52"] = {...}
-
-        persona が無い/形式が違う/未定義なら空dict。
+        persona.raw["llm_request_defaults"][model_name] を取得。
+        無ければ空 dict。
         """
         p = self.persona
         if p is None:
@@ -115,93 +94,20 @@ class ModelsAI2:
         if not isinstance(defs, dict):
             return {}
 
-        # "gpt52" などモデル名キー直指定
         d = defs.get(model_name)
         if isinstance(d, dict):
             return dict(d)
 
-        # フォールバック：model_family で拾う
+        # model_family フォールバック（将来用）
         try:
             extra = (self.model_props.get(model_name) or {}).get("extra") or {}
             fam = extra.get("model_family")
-            if isinstance(fam, str):
-                dd = defs.get(fam)
-                if isinstance(dd, dict):
-                    return dict(dd)
+            if isinstance(fam, str) and fam in defs and isinstance(defs.get(fam), dict):
+                return dict(defs[fam])
         except Exception:
             pass
 
         return {}
-
-    # ---------------------------------------
-    # 内部：model_props を最新化
-    # ---------------------------------------
-    def _refresh_model_props(self) -> None:
-        try:
-            self.model_props = self.llm_manager.get_model_props() or {}
-        except Exception:
-            # 最悪ここが落ちても collect は継続
-            self.model_props = self.model_props or {}
-
-    # ---------------------------------------
-    # 内部：AIManager(enabled_models) を LLMManager 側へ同期
-    # ---------------------------------------
-    def _sync_enabled_from_state(self) -> Dict[str, Any]:
-        """
-        state["ai_manager"]["enabled_models"] があれば LLMManager 側へ反映する。
-        戻り値はデバッグ用。
-        """
-        dbg: Dict[str, Any] = {"synced": False}
-
-        s = self.state
-        if s is None:
-            return dbg
-
-        ai = None
-        try:
-            ai = getattr(s, "get", lambda k, d=None: d)("ai_manager", None)
-        except Exception:
-            ai = None
-
-        if not isinstance(ai, dict):
-            return dbg
-
-        enabled = ai.get("enabled_models")
-        if not isinstance(enabled, dict) or not enabled:
-            return dbg
-
-        # LLMManager.set_enabled_models があればそれが正
-        if hasattr(self.llm_manager, "set_enabled_models"):
-            try:
-                self.llm_manager.set_enabled_models({str(k): bool(v) for k, v in enabled.items()})
-                dbg["synced"] = True
-                dbg["source"] = "ai_manager.enabled_models -> llm_manager.set_enabled_models"
-                return dbg
-            except Exception as e:
-                dbg["error"] = str(e)
-
-        return dbg
-
-    # ---------------------------------------
-    # 内部：今回の呼び出しで使う enabled_models を決定
-    # ---------------------------------------
-    def _resolve_enabled_models(self) -> List[str]:
-        """
-        優先順位:
-          1) __init__ で enabled_models を明示指定された場合はそれ
-          2) それ以外は model_props の enabled=True を全て
-        """
-        if self._enabled_models_override is not None:
-            return list(self._enabled_models_override)
-
-        enabled: List[str] = []
-        for name, props in (self.model_props or {}).items():
-            try:
-                if props.get("enabled", True):
-                    enabled.append(name)
-            except Exception:
-                pass
-        return enabled
 
     # ---------------------------------------
     # メイン
@@ -216,29 +122,41 @@ class ModelsAI2:
     ) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
 
-        # ★最新状態へ追従
-        self._refresh_model_props()
-        sync_dbg = self._sync_enabled_from_state()
-        if sync_dbg.get("synced"):
-            # enabled反映後に props を取り直す（enabledが変わるため）
-            self._refresh_model_props()
+        # =====================================================
+        # ★ 最重要：毎回 LLMManager の最新状態を同期
+        # =====================================================
+        self.model_props = self.llm_manager.get_model_props()
+        self.enabled_models = [
+            name for name, props in self.model_props.items()
+            if props.get("enabled", True)
+        ]
 
-        enabled_models = self._resolve_enabled_models()
+        st.write("[DEBUG:ModelsAI2] enabled_models =", self.enabled_models)
+        st.write(
+            "[DEBUG:ModelsAI2] model_props.enabled =",
+            {k: (v or {}).get("enabled", True) for k, v in self.model_props.items()},
+        )
 
-        if not enabled_models:
+        if not self.enabled_models:
             results["_system"] = {
                 "status": "error",
                 "text": "",
                 "error": "enabled_models is empty",
                 "traceback": None,
-                "sync_dbg": sync_dbg,
-                "known_models": list((self.model_props or {}).keys()),
             }
             return results
 
-        for model_name in enabled_models:
+        # =====================================================
+        # 各モデル呼び出し
+        # =====================================================
+        for model_name in self.enabled_models:
             persona_defaults = self._get_persona_call_defaults(model_name)
             call_kwargs: Dict[str, Any] = dict(persona_defaults)
+
+            st.write(
+                f"[DEBUG:ModelsAI2] calling model={model_name} "
+                f"kwargs={call_kwargs}"
+            )
 
             try:
                 completion: CompletionType = self.llm_manager.chat(
@@ -247,7 +165,17 @@ class ModelsAI2:
                     **call_kwargs,
                 )
 
+                st.write(
+                    f"[DEBUG:ModelsAI2] done model={model_name} "
+                    f"type={type(completion)}"
+                )
+
                 norm = self._normalize_completion(completion)
+
+                st.write(
+                    f"[DEBUG:ModelsAI2] norm model={model_name} "
+                    f"text_len={len(norm['text'] or '')}"
+                )
 
                 results[model_name] = {
                     "status": "ok",
@@ -263,6 +191,10 @@ class ModelsAI2:
                 }
 
             except Exception as e:
+                st.warning(
+                    f"[DEBUG:ModelsAI2] ERROR model={model_name}: {e}"
+                )
+
                 results[model_name] = {
                     "status": "error",
                     "text": "",
@@ -275,11 +207,5 @@ class ModelsAI2:
                     "reply_length_mode": reply_length_mode,
                     "call_kwargs": call_kwargs,
                 }
-
-        # ★collect全体のデバッグ情報（最後に添える）
-        results["_meta"] = {
-            "sync_dbg": sync_dbg,
-            "enabled_models_used": list(enabled_models),
-        }
 
         return results
