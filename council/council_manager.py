@@ -130,7 +130,11 @@ class CouncilManager:
 
         # NarratorManager / NarratorAI
         if "narrator_manager" not in st.session_state:
-            st.session_state["narrator_manager"] = NarratorManager(state=st.session_state)
+            # st.session_state["narrator_manager"] = NarratorManager(state=st.session_state)
+
+            persona_id = getattr(getattr(self.partner, "persona", None), "char_id", None) or self.partner_role
+            st.session_state["narrator_manager"] = NarratorManager(state=st.session_state, persona_id=persona_id)
+
         self.narrator_manager: NarratorManager = st.session_state["narrator_manager"]
 
         st.write("[DEBUG:Council] create NarratorManager / NarratorAI")
