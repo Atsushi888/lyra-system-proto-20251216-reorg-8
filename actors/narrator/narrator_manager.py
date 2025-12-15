@@ -130,7 +130,10 @@ class NarratorManager:
             emotion_override=None,
         )
 
-        judge_result = self.judge_ai.run(models_result)
+        # judge_result = self.judge_ai.run(models_result)
+
+        prio = self.state.get("narrator_priority") or []
+        judge_result = self.judge_ai.run(models_result, priority=prio)
 
         final_text = (
             judge_result.get("chosen_text")
