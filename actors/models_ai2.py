@@ -19,6 +19,7 @@ class ModelsAI2:
     - 例外が出ても results が空になるのを防ぐ
     - 各モデルごとに status / error / traceback / call_kwargs を必ず残す
     - persona(JSON) の llm_request_defaults をモデル呼び出しに反映できる
+    - error_code / error_brief をできるだけ抽出して残す
     """
 
     def __init__(
@@ -36,7 +37,9 @@ class ModelsAI2:
 
         # enabled_models を「固定したい場合のみ」保持。
         # None の場合は collect() 毎に llm_manager 側の enabled を読み直す。
-        self._enabled_models_override: Optional[List[str]] = list(enabled_models) if enabled_models is not None else None
+        self._enabled_models_override: Optional[List[str]] = (
+            list(enabled_models) if enabled_models is not None else None
+        )
 
     # ---------------------------------------
     # 内部ヘルパ：LLM からの戻り値を正規化
@@ -73,7 +76,11 @@ class ModelsAI2:
     # ---------------------------------------
     # Persona defaults を取り出す（モデル別）
     # ---------------------------------------
-    def _get_persona_call_defaults(self, model_name: str, model_props: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    def _get_persona_call_defaults(
+        self,
+        model_name: str,
+        model_props: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
         """
         persona.raw["llm_request_defaults"]["gpt52"] = {...} を想定。
 
@@ -130,6 +137,46 @@ class ModelsAI2:
                 # props が壊れてても落とさない
                 enabled.append(name)
         return enabled
+
+    # ---------------------------------------
+    # 例外から error_code / error_brief を雑にでも抜く
+    # ---------------------------------------
+    @staticmethod
+    def _extract_error_fields(e: Exception) -> tuple[Optional[str], Optional[str]]:
+        """
+        いろんな例外型に耐えるため、存在しそうな属性を順番に拾う。
+        - error_code: 数値/文字列どちらでもOK（最終的に str）
+        - error_brief: 一行の短文
+        """
+        code: Optional[str] = None
+        brief: Optional[str] = None
+
+        # 1) よくある属性
+        for attr in ("status_code", "code", "error_code"):
+            v = getattr(e, attr, None)
+            if v is not None and str(v).strip():
+                code = str(v).strip()
+                break
+
+        # 2) response / body っぽいもの
+        for attr in ("response", "body", "data"):
+            v = getattr(e, attr, None)
+            if isinstance(v, dict):
+                # OpenRouter等でありがち
+                c2 = v.get("code") or v.get("error_code") or v.get("status")
+                m2 = v.get("message") or v.get("error") or v.get("detail")
+                if code is None and c2 is not None:
+                    code = str(c2).strip()
+                if brief is None and m2 is not None:
+                    brief = str(m2).strip()
+                break
+
+        # 3) 文字列から拾う（最後の手段）
+        s = str(e).strip()
+        if not brief and s:
+            brief = s.splitlines()[0][:300]
+
+        return code, brief
 
     # ---------------------------------------
     # メイン
@@ -198,6 +245,8 @@ class ModelsAI2:
                     "raw": None,
                     "usage": None,
                     "error": f"model '{model_name}' not found in llm_manager.get_model_props()",
+                    "error_code": "model_not_found",
+                    "error_brief": f"model '{model_name}' missing from model_props",
                     "traceback": None,
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
@@ -223,6 +272,8 @@ class ModelsAI2:
                     "raw": norm["raw"],
                     "usage": norm["usage"],
                     "error": None,
+                    "error_code": None,
+                    "error_brief": None,
                     "traceback": None,
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
@@ -231,12 +282,15 @@ class ModelsAI2:
                 }
 
             except Exception as e:
+                code, brief = self._extract_error_fields(e)
                 results[model_name] = {
                     "status": "error",
                     "text": "",
                     "raw": None,
                     "usage": None,
                     "error": str(e),
+                    "error_code": code,
+                    "error_brief": brief,
                     "traceback": traceback.format_exc(limit=8),
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
