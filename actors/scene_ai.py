@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, MutableMapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 import os
 import streamlit as st
@@ -22,10 +22,10 @@ class SceneAI:
     """
     シーン情報（world_state）の唯一の正規窓口。
     """
-    state: MutableMapping[str, Any]
+    state: Mapping[str, Any]
 
-    def __init__(self, state: Optional[MutableMapping[str, Any]] = None) -> None:
-        self.state = state if state is not None else st.session_state
+    def __init__(self, state: Optional[Mapping[str, Any]] = None) -> None:
+        self.state = state or st.session_state
 
         # SceneManager をセッション内で 1 個だけ確保
         mgr_key = "scene_manager"
@@ -33,20 +33,18 @@ class SceneAI:
         if not isinstance(mgr, SceneManager):
             mgr = SceneManager(path="actors/scene/scene_bonus/scene_emotion_map.json")
             mgr.load()
-            self.state[mgr_key] = mgr
+            self.state[mgr_key] = mgr  # type: ignore[index]
         self.manager: SceneManager = mgr
 
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
         ws = self.state.get("world_state")
-
-        # --- 初回（未初期化） ---
         if not isinstance(ws, dict) or not ws:
-            player_name = str(self.state.get("player_name") or "アツシ").strip() or "アツシ"
-            partner_name = str(self.state.get("partner_name") or "フローリア").strip() or "フローリア"
-
+            player_name = str(st.session_state.get("player_name") or "アツシ").strip() or "アツシ"
+            partner_name = str(st.session_state.get("partner_name") or "フローリア").strip() or "フローリア"
             home = f"{player_name}の部屋"
+
             ctx = WorldContext(
                 player_name=player_name,
                 partner_name=partner_name,
@@ -58,21 +56,20 @@ class SceneAI:
                 weather="clear",
             )
 
-            # ★ここが落ちていた本丸：InitAI.apply を用意する（init_ai.py側で実装）
+            # ★互換：InitAI.apply が必ず存在するように init_ai 側で実装済み
             InitAI.apply(ctx, state=self.state)
             return
 
-        # --- 既存 ws がある場合：不足だけ補完 ---
-        ws.setdefault("player_name", self.state.get("player_name", "アツシ"))
+        # --- 不足のみ補完 ---
+        ws.setdefault("player_name", st.session_state.get("player_name", "アツシ"))  # type: ignore[arg-type]
 
         loc = ws.get("locations")
         if not isinstance(loc, dict):
             loc = {}
-
         player_name = str(ws.get("player_name") or "アツシ").strip() or "アツシ"
         home = f"{player_name}の部屋"
         loc.setdefault("player", home)
-        loc.setdefault("floria", home)  # 互換：floriaキーは残す
+        loc.setdefault("floria", home)
         ws["locations"] = loc
 
         t = ws.get("time")
@@ -83,13 +80,12 @@ class SceneAI:
         ws["time"] = t
 
         # others_present（manual override があれば尊重）
-        others_present = ws.get("others_present")
         ws_manual = st.session_state.get("world_state_manual_controls")
         if isinstance(ws_manual, dict) and isinstance(ws_manual.get("others_present"), bool):
-            others_present = ws_manual["others_present"]
-        if not isinstance(others_present, bool):
-            others_present = False
-        ws["others_present"] = others_present
+            ws["others_present"] = ws_manual["others_present"]
+        else:
+            if not isinstance(ws.get("others_present"), bool):
+                ws["others_present"] = False
 
         ws.setdefault("weather", "clear")
 
@@ -99,29 +95,33 @@ class SceneAI:
         party["mode"] = self._calc_party_mode(loc.get("player"), loc.get("floria"))
         ws["party"] = party
 
-        self.state["world_state"] = ws
+        self.state["world_state"] = ws  # type: ignore[index]
 
-        # manual_controls の最低保証（InitAIと同等キー）
-        if not isinstance(st.session_state.get("world_state_manual_controls"), dict):
+        # manual_controls の最低保証
+        if "world_state_manual_controls" not in st.session_state or not isinstance(
+            st.session_state.get("world_state_manual_controls"), dict
+        ):
             st.session_state["world_state_manual_controls"] = {
-                "others_present": others_present,
+                "others_present": bool(ws["others_present"]),
                 "interaction_mode_hint": "auto",
             }
         else:
-            st.session_state["world_state_manual_controls"].setdefault("others_present", others_present)
+            st.session_state["world_state_manual_controls"].setdefault("others_present", bool(ws["others_present"]))
             st.session_state["world_state_manual_controls"].setdefault("interaction_mode_hint", "auto")
 
-        if not isinstance(st.session_state.get("emotion_manual_controls"), dict):
+        if "emotion_manual_controls" not in st.session_state or not isinstance(
+            st.session_state.get("emotion_manual_controls"), dict
+        ):
             st.session_state["emotion_manual_controls"] = {
-                "environment": "with_others" if others_present else "alone",
-                "others_present": others_present,
+                "environment": "with_others" if ws["others_present"] else "alone",
+                "others_present": bool(ws["others_present"]),
                 "interaction_mode_hint": "auto",
             }
         else:
             st.session_state["emotion_manual_controls"].setdefault(
-                "environment", "with_others" if others_present else "alone"
+                "environment", "with_others" if ws["others_present"] else "alone"
             )
-            st.session_state["emotion_manual_controls"].setdefault("others_present", others_present)
+            st.session_state["emotion_manual_controls"].setdefault("others_present", bool(ws["others_present"]))
             st.session_state["emotion_manual_controls"].setdefault("interaction_mode_hint", "auto")
 
     @staticmethod
@@ -164,10 +164,17 @@ class SceneAI:
         new_ws["locations"] = locs
 
         self._sync_party_mode(new_ws)
-        self.state["world_state"] = new_ws
+        self.state["world_state"] = new_ws  # type: ignore[index]
+
         self._ensure_initialized()
 
-    def move_player(self, location: str, *, time_slot: Optional[str] = None, time_str: Optional[str] = None) -> None:
+    def move_player(
+        self,
+        location: str,
+        *,
+        time_slot: Optional[str] = None,
+        time_str: Optional[str] = None,
+    ) -> None:
         self._ensure_initialized()
         ws = self.state.get("world_state") or {}
         if not isinstance(ws, dict):
@@ -189,7 +196,7 @@ class SceneAI:
         ws["locations"] = locs
         ws["time"] = t
         self._sync_party_mode(ws)
-        self.state["world_state"] = ws
+        self.state["world_state"] = ws  # type: ignore[index]
 
     def move_floria(self, location: str, *, keep_time: bool = True) -> None:
         self._ensure_initialized()
@@ -212,7 +219,7 @@ class SceneAI:
             ws["time"] = t
 
         self._sync_party_mode(ws)
-        self.state["world_state"] = ws
+        self.state["world_state"] = ws  # type: ignore[index]
 
     def get_scene_emotion(self, world_state: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
         if world_state is None:
@@ -230,7 +237,11 @@ class SceneAI:
         slot_name: Optional[str] = t.get("slot")
         time_str: Optional[str] = t.get("time_str")
 
-        return self.manager.get_for(location=location, time_str=time_str, slot_name=slot_name)
+        return self.manager.get_for(
+            location=location,
+            time_str=time_str,
+            slot_name=slot_name,
+        )
 
     def get_emotion_bonus(self) -> Dict[str, float]:
         return self.get_scene_emotion()
@@ -245,4 +256,7 @@ class SceneAI:
             scene_emotion=emo,
         )
 
-        return {"world_state": ws, "scene_emotion": emo}
+        return {
+            "world_state": ws,
+            "scene_emotion": emo,
+        }
