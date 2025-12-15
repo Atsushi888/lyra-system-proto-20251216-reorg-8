@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union, Mapping
 import traceback
 
 from llm.llm_manager import LLMManager
@@ -17,6 +17,7 @@ class ModelsAI2:
     - 例外が出ても「models が空」になることを絶対に防ぐ
     - 各モデルごとに status / error / traceback を必ず残す
     - Persona(JSON)の llm_request_defaults をモデル呼び出しに反映できるようにする
+    - UI(AIManager)での enabled_models 変更に追従する（同期ズレを潰す）
     """
 
     def __init__(
@@ -25,19 +26,15 @@ class ModelsAI2:
         *,
         enabled_models: Optional[List[str]] = None,
         persona: Any = None,
+        state: Optional[Mapping[str, Any]] = None,  # ★追加: session_state等
     ) -> None:
         self.llm_manager = llm_manager
         self.persona = persona
+        self.state = state
 
+        # ※これらは collect() のたびに refresh する（初期値は保険）
         self.model_props: Dict[str, Dict[str, Any]] = llm_manager.get_model_props()
-
-        if enabled_models is not None:
-            self.enabled_models = list(enabled_models)
-        else:
-            self.enabled_models = [
-                name for name, props in self.model_props.items()
-                if props.get("enabled", True)
-            ]
+        self._enabled_models_override: Optional[List[str]] = list(enabled_models) if enabled_models else None
 
     # ---------------------------------------
     # 内部ヘルパ：LLM からの戻り値を正規化
@@ -100,30 +97,88 @@ class ModelsAI2:
         if isinstance(d, dict):
             return dict(d)
 
-        # フォールバック：model_family で拾いたい場合に備える（将来用）
-        # 例: props[model_name]["extra"]["model_family"]
+        # フォールバック：model_family で拾う
         try:
             extra = (self.model_props.get(model_name) or {}).get("extra") or {}
             fam = extra.get("model_family")
-            if isinstance(fam, str) and fam in defs and isinstance(defs.get(fam), dict):
-                return dict(defs[fam])
+            if isinstance(fam, str):
+                dd = defs.get(fam)
+                if isinstance(dd, dict):
+                    return dict(dd)
         except Exception:
             pass
 
         return {}
 
     # ---------------------------------------
-    # 内部ヘルパ：kwargs を安全に合成
+    # 内部：model_props を最新化
     # ---------------------------------------
-    @staticmethod
-    def _merge_kwargs(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-        out = dict(base)
-        for k, v in (override or {}).items():
-            # None は「指定なし」として無視（潰さない）
-            if v is None:
-                continue
-            out[k] = v
-        return out
+    def _refresh_model_props(self) -> None:
+        try:
+            self.model_props = self.llm_manager.get_model_props() or {}
+        except Exception:
+            # 最悪ここが落ちても collect は継続
+            self.model_props = self.model_props or {}
+
+    # ---------------------------------------
+    # 内部：AIManager(enabled_models) を LLMManager 側へ同期
+    # ---------------------------------------
+    def _sync_enabled_from_state(self) -> Dict[str, Any]:
+        """
+        state["ai_manager"]["enabled_models"] があれば LLMManager 側へ反映する。
+        戻り値はデバッグ用。
+        """
+        dbg: Dict[str, Any] = {"synced": False}
+
+        s = self.state
+        if s is None:
+            return dbg
+
+        ai = None
+        try:
+            ai = getattr(s, "get", lambda k, d=None: d)("ai_manager", None)
+        except Exception:
+            ai = None
+
+        if not isinstance(ai, dict):
+            return dbg
+
+        enabled = ai.get("enabled_models")
+        if not isinstance(enabled, dict) or not enabled:
+            return dbg
+
+        # LLMManager.set_enabled_models があればそれが正
+        if hasattr(self.llm_manager, "set_enabled_models"):
+            try:
+                self.llm_manager.set_enabled_models({str(k): bool(v) for k, v in enabled.items()})
+                dbg["synced"] = True
+                dbg["source"] = "ai_manager.enabled_models -> llm_manager.set_enabled_models"
+                return dbg
+            except Exception as e:
+                dbg["error"] = str(e)
+
+        return dbg
+
+    # ---------------------------------------
+    # 内部：今回の呼び出しで使う enabled_models を決定
+    # ---------------------------------------
+    def _resolve_enabled_models(self) -> List[str]:
+        """
+        優先順位:
+          1) __init__ で enabled_models を明示指定された場合はそれ
+          2) それ以外は model_props の enabled=True を全て
+        """
+        if self._enabled_models_override is not None:
+            return list(self._enabled_models_override)
+
+        enabled: List[str] = []
+        for name, props in (self.model_props or {}).items():
+            try:
+                if props.get("enabled", True):
+                    enabled.append(name)
+            except Exception:
+                pass
+        return enabled
 
     # ---------------------------------------
     # メイン
@@ -138,23 +193,28 @@ class ModelsAI2:
     ) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
 
-        if not self.enabled_models:
-            # ★ ここが重要：enabled_models 空でも必ず痕跡を残す
+        # ★最新状態へ追従
+        self._refresh_model_props()
+        sync_dbg = self._sync_enabled_from_state()
+        if sync_dbg.get("synced"):
+            # enabled反映後に props を取り直す（enabledが変わるため）
+            self._refresh_model_props()
+
+        enabled_models = self._resolve_enabled_models()
+
+        if not enabled_models:
             results["_system"] = {
                 "status": "error",
                 "text": "",
                 "error": "enabled_models is empty",
                 "traceback": None,
+                "sync_dbg": sync_dbg,
+                "known_models": list((self.model_props or {}).keys()),
             }
             return results
 
-        for model_name in self.enabled_models:
-            # Persona由来の呼び出しデフォルト（モデル別）
+        for model_name in enabled_models:
             persona_defaults = self._get_persona_call_defaults(model_name)
-
-            # このcollect呼び出し側（AnswerTalker）から渡ってきたメタは
-            # LLMへは直接渡さない（ただし将来必要ならここで制御可能）
-            # → いまは persona_defaults のみを LLM kwargs として渡す。
             call_kwargs: Dict[str, Any] = dict(persona_defaults)
 
             try:
@@ -176,7 +236,7 @@ class ModelsAI2:
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
                     "reply_length_mode": reply_length_mode,
-                    "call_kwargs": call_kwargs,  # ★デバッグ用：実際に渡したkwargs
+                    "call_kwargs": call_kwargs,
                 }
 
             except Exception as e:
@@ -190,7 +250,13 @@ class ModelsAI2:
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
                     "reply_length_mode": reply_length_mode,
-                    "call_kwargs": call_kwargs,  # ★失敗時も残す
+                    "call_kwargs": call_kwargs,
                 }
+
+        # ★collect全体のデバッグ情報（最後に添える）
+        results["_meta"] = {
+            "sync_dbg": sync_dbg,
+            "enabled_models_used": list(enabled_models),
+        }
 
         return results
