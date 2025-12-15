@@ -7,21 +7,20 @@ import traceback
 from llm.llm_manager import LLMManager
 
 
-CompletionType = Union[Dict[str, Any], Tuple[Any, ...], str, None]
+CompletionType = Union[Dict[str, Any], Tuple[Any, ...], str]
 
 
 class ModelsAI2:
     """
-    複数 LLM から一斉に回答案を集めるためのクラス（デバッグ強化版）。
+    複数 LLM から一斉に回答案を集めるクラス（デバッグ強化版 / refresh対応）。
 
-    ★ 方針
-    - 例外が出ても「models が空」になることを防ぐ（最低でも _system を残す）
-    - 各モデルごとに status / error / traceback / call_kwargs を必ず残す
-    - Persona(JSON)の llm_request_defaults をモデル呼び出しに反映できるようにする
+    ★ gpt52 が出ない系の原因を潰すための重要方針
+    - enabled_models を __init__ の一度きりで確定しない
+    - collect() のたびに LLMManager の最新 model_props を読み直して enabled_models を再計算する
+      → AI Manager / LLMManager 側の enabled 更新が即時反映される
 
-    ★ 互換性
-    - AnswerTalker 側が ModelsAI2(..., state=...) で呼んでも落ちないように
-      __init__ で state を受け取る（使わなくても受ける）
+    ★ 例外が出ても「models が空」になることを防ぐ
+    - _meta で「今回何を呼ぼうとしたか」「なぜ呼ばれないか」を必ず残す
     """
 
     def __init__(
@@ -30,30 +29,48 @@ class ModelsAI2:
         *,
         enabled_models: Optional[List[str]] = None,
         persona: Any = None,
-        state: Optional[Dict[str, Any]] = None,   # ★互換：受け取る
     ) -> None:
         self.llm_manager = llm_manager
         self.persona = persona
-        self.state: Dict[str, Any] = state if isinstance(state, dict) else {}
 
-        # LLMManager 側のモデルプロパティ（enabled など）
+        # 初期値。collect() で refresh() して最新にする。
+        self._enabled_models_override: Optional[List[str]] = list(enabled_models) if enabled_models else None
+        self.model_props: Dict[str, Dict[str, Any]] = {}
+        self.enabled_models: List[str] = []
+
+        self.refresh()
+
+    # ---------------------------------------
+    # refresh: 最新の model_props / enabled_models を確定
+    # ---------------------------------------
+    def refresh(self) -> None:
+        """
+        LLMManager の最新 model_props を取得し、enabled_models を確定する。
+        ここが「gpt52 が起案要請されない」問題の第一原因を潰す要。
+        """
         try:
-            self.model_props: Dict[str, Dict[str, Any]] = llm_manager.get_model_props() or {}
+            self.model_props = self.llm_manager.get_model_props() or {}
         except Exception:
             self.model_props = {}
 
-        # enabled_models 指定がなければ model_props の enabled を見て決める
-        if enabled_models is not None:
-            self.enabled_models = list(enabled_models)
+        if self._enabled_models_override is not None:
+            # 明示指定がある場合はそれを優先（ただし props に存在しないモデルは落とす）
+            filtered: List[str] = []
+            for name in self._enabled_models_override:
+                if name in self.model_props:
+                    filtered.append(name)
+            self.enabled_models = filtered
         else:
-            self.enabled_models = [
-                name for name, props in self.model_props.items()
-                if (props or {}).get("enabled", True)
-            ]
-
-        # それでも空なら、最低限プロパティのキーは候補に入れておく
-        if not self.enabled_models and self.model_props:
-            self.enabled_models = list(self.model_props.keys())
+            # props の enabled を見て決める
+            enabled: List[str] = []
+            for name, props in (self.model_props or {}).items():
+                try:
+                    if (props or {}).get("enabled", True):
+                        enabled.append(name)
+                except Exception:
+                    # props 破損でも安全側で enabled 扱い（ただし後で呼んで落ちてもログに残る）
+                    enabled.append(name)
+            self.enabled_models = enabled
 
     # ---------------------------------------
     # 内部ヘルパ：LLM からの戻り値を正規化
@@ -111,16 +128,16 @@ class ModelsAI2:
         if not isinstance(defs, dict):
             return {}
 
-        # 1) "gpt52" 等のモデル名キー直指定
+        # "gpt52" などモデル名キー直指定
         d = defs.get(model_name)
         if isinstance(d, dict):
             return dict(d)
 
-        # 2) 将来用：model_family で拾う
+        # フォールバック：model_family で拾いたい場合に備える（将来用）
         try:
             extra = (self.model_props.get(model_name) or {}).get("extra") or {}
             fam = extra.get("model_family")
-            if isinstance(fam, str) and isinstance(defs.get(fam), dict):
+            if isinstance(fam, str) and fam in defs and isinstance(defs.get(fam), dict):
                 return dict(defs[fam])
         except Exception:
             pass
@@ -128,20 +145,7 @@ class ModelsAI2:
         return {}
 
     # ---------------------------------------
-    # 内部ヘルパ：kwargs を安全に合成
-    # ---------------------------------------
-    @staticmethod
-    def _merge_kwargs(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-        out = dict(base)
-        for k, v in (override or {}).items():
-            # None は「指定なし」として無視（潰さない）
-            if v is None:
-                continue
-            out[k] = v
-        return out
-
-    # ---------------------------------------
-    # メイン
+    # collect: メイン
     # ---------------------------------------
     def collect(
         self,
@@ -153,35 +157,59 @@ class ModelsAI2:
     ) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
 
+        # ★毎回 refresh：これが gpt52 不起案の最重要対策
+        self.refresh()
+
+        # デバッグ用スナップショット
+        enabled_snapshot: Dict[str, bool] = {}
+        for name, props in (self.model_props or {}).items():
+            try:
+                enabled_snapshot[name] = bool((props or {}).get("enabled", True))
+            except Exception:
+                enabled_snapshot[name] = True
+
+        # messages 自体が空なら、モデル呼び出し不能
         if not messages:
+            results["_meta"] = {
+                "status": "error",
+                "error": "messages_empty",
+                "enabled_models_used": list(self.enabled_models),
+                "enabled_snapshot": enabled_snapshot,
+                "mode_current": mode_current,
+                "reply_length_mode": reply_length_mode,
+                "emotion_override": emotion_override,
+            }
             results["_system"] = {
                 "status": "error",
                 "text": "",
                 "error": "messages is empty",
                 "traceback": None,
-                "raw": None,
-                "usage": None,
-                "call_kwargs": {},
             }
             return results
 
         if not self.enabled_models:
+            # ★ enabled_models 空でも必ず痕跡を残す
+            results["_meta"] = {
+                "status": "error",
+                "error": "enabled_models_empty",
+                "enabled_models_used": [],
+                "enabled_snapshot": enabled_snapshot,
+                "mode_current": mode_current,
+                "reply_length_mode": reply_length_mode,
+                "emotion_override": emotion_override,
+            }
             results["_system"] = {
                 "status": "error",
                 "text": "",
-                "error": "enabled_models is empty",
+                "error": "enabled_models is empty (after refresh)",
                 "traceback": None,
-                "raw": None,
-                "usage": None,
-                "call_kwargs": {},
             }
             return results
 
-        for model_name in self.enabled_models:
-            # Persona由来の呼び出しデフォルト（モデル別）
-            persona_defaults = self._get_persona_call_defaults(model_name)
+        errors_summary: List[Dict[str, str]] = []
 
-            # ここで「collect呼び出しのメタ」は LLM へ直接渡さない（安全）
+        for model_name in self.enabled_models:
+            persona_defaults = self._get_persona_call_defaults(model_name)
             call_kwargs: Dict[str, Any] = dict(persona_defaults)
 
             try:
@@ -194,11 +222,11 @@ class ModelsAI2:
                 norm = self._normalize_completion(completion)
                 text = (norm["text"] or "").strip()
 
-                # ★「成功だが空」は区別できるようにしておく（UIで gpt52 が空になるケース）
+                # 空テキストは「okだけど空」扱いにして、後段で usable から落ちるようにする
                 status = "ok" if text else "empty"
 
                 results[model_name] = {
-                    "status": status,  # ok / empty / error
+                    "status": status,
                     "text": text,
                     "raw": norm["raw"],
                     "usage": norm["usage"],
@@ -207,40 +235,52 @@ class ModelsAI2:
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
                     "reply_length_mode": reply_length_mode,
-                    "call_kwargs": call_kwargs,  # ★実際に渡したkwargs
+                    "call_kwargs": call_kwargs,  # ★デバッグ用：実際に渡したkwargs
                 }
 
+                if status != "ok":
+                    errors_summary.append(
+                        {"model": model_name, "reason": "empty_text"}
+                    )
+
             except Exception as e:
+                tb = traceback.format_exc(limit=8)
                 results[model_name] = {
                     "status": "error",
                     "text": "",
                     "raw": None,
                     "usage": None,
                     "error": str(e),
-                    "traceback": traceback.format_exc(limit=10),
+                    "traceback": tb,
                     "mode_current": mode_current,
                     "emotion_override": emotion_override,
                     "reply_length_mode": reply_length_mode,
                     "call_kwargs": call_kwargs,  # ★失敗時も残す
                 }
+                errors_summary.append(
+                    {"model": model_name, "reason": f"exception: {str(e)}"}
+                )
 
-        # 最低限、結果が空にならない保険
-        if not results:
+        # ★メタを必ず付ける（Narrator Debug が原因を即特定できる）
+        results["_meta"] = {
+            "status": "ok",
+            "error": "",
+            "enabled_models_used": list(self.enabled_models),
+            "enabled_snapshot": enabled_snapshot,
+            "mode_current": mode_current,
+            "reply_length_mode": reply_length_mode,
+            "emotion_override": emotion_override,
+            "errors_summary": errors_summary,
+        }
+
+        # ★万一ここまでで results がモデル分ゼロになっても _system を残す（保険）
+        model_keys = [k for k in results.keys() if not k.startswith("_")]
+        if not model_keys:
             results["_system"] = {
                 "status": "error",
                 "text": "",
-                "error": "collect produced empty results unexpectedly",
+                "error": "no model results were recorded (unexpected)",
                 "traceback": None,
-                "raw": None,
-                "usage": None,
-                "call_kwargs": {},
             }
-
-        # 便利メタ（UI側が使いたい時のため）
-        results["_meta"] = {
-            "enabled_models": list(self.enabled_models),
-            "mode_current": mode_current,
-            "reply_length_mode": reply_length_mode,
-        }
 
         return results
