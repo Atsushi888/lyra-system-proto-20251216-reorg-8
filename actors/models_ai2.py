@@ -36,17 +36,16 @@ class ModelsAI2:
         self.model_props: Dict[str, Dict[str, Any]] = llm_manager.get_model_props()
         self._enabled_models_override: Optional[List[str]] = list(enabled_models) if enabled_models else None
 
-    # ---------------------------------------
-    # 内部ヘルパ：LLM からの戻り値を正規化
-    # ---------------------------------------
     @staticmethod
     def _normalize_completion(completion: CompletionType) -> Dict[str, Any]:
         text: str = ""
         usage: Any = None
         raw: Any = None
-
+    
         if isinstance(completion, dict):
             raw = completion
+    
+            # 1) まず簡易キー
             text = (
                 completion.get("text")
                 or completion.get("content")
@@ -54,18 +53,42 @@ class ModelsAI2:
                 or ""
             )
             usage = completion.get("usage")
-
+    
+            # 2) OpenAI/OpenRouter互換: choices[0].message.content
+            if not text:
+                try:
+                    choices = completion.get("choices")
+                    if isinstance(choices, list) and choices:
+                        c0 = choices[0] or {}
+                        if isinstance(c0, dict):
+                            msg = c0.get("message")
+                            if isinstance(msg, dict):
+                                text = msg.get("content") or ""
+                            if not text:
+                                # まれに choices[0].text 形式
+                                text = c0.get("text") or ""
+                except Exception:
+                    pass
+    
+            # 3) さらに保険（providerによっては data/output など）
+            if not text:
+                for k in ("output", "data", "result", "response"):
+                    v = completion.get(k)
+                    if isinstance(v, str) and v.strip():
+                        text = v
+                        break
+    
         elif isinstance(completion, (tuple, list)):
             raw = {"raw_tuple": completion}
             if completion:
                 text = str(completion[0] or "")
             if len(completion) >= 2:
                 usage = completion[1]
-
+    
         else:
             raw = {"raw": completion}
             text = "" if completion is None else str(completion)
-
+    
         return {"text": text, "usage": usage, "raw": raw}
 
     # ---------------------------------------
