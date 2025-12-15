@@ -51,7 +51,8 @@ class NarratorManager:
         # 保険：AI Manager 設定があれば LLMManager に同期する
         self._sync_llm_enabled_from_ai_manager()
 
-        self.models_ai = ModelsAI2(llm_manager=self.llm_manager)
+        # self.models_ai = ModelsAI2(llm_manager=self.llm_manager)
+        self.models_ai = ModelsAI2(llm_manager=self.llm_manager, state=self.state)
         self.judge_ai = JudgeAI3(mode="normal")
 
         history = self.state.get("narrator_history")
