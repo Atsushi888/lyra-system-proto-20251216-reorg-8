@@ -9,60 +9,53 @@ from llm.llm_manager import LLMManager
 from actors.emotion.emotion_modes.context import JudgeSignal, get_default_selectors
 
 
-# ==============================
-# データ構造（短期・長期）
-# ==============================
+def _clamp01(x: float) -> float:
+    try:
+        v = float(x)
+    except Exception:
+        return 0.0
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
 
 @dataclass
 class EmotionResult:
-    """
-    フローリア／リセリア自身の「短期的な感情状態」を表すスナップショット。
-    （1ターンごと / ComposerAI の最終返答ベース）
-    """
-    mode: str = "normal"        # "normal" / "erotic" / "debate" など
-    affection: float = 0.0      # 好意・親しみ（0.0〜1.0）
-    arousal: float = 0.0        # 感情の高まり（性的に限定しない）
-    tension: float = 0.0        # 緊張・不安
-    anger: float = 0.0          # 怒り
-    sadness: float = 0.0        # 悲しみ
-    excitement: float = 0.0     # 期待・ワクワク
+    mode: str = "normal"
+    affection: float = 0.0
+    arousal: float = 0.0
+    tension: float = 0.0
+    anger: float = 0.0
+    sadness: float = 0.0
+    excitement: float = 0.0
 
-    # ドキドキ系（一時的な高揚）
-    doki_power: float = 0.0     # 0〜100想定（UI からの入力）
-    doki_level: int = 0         # 0〜4 段階
+    doki_power: float = 0.0
+    doki_level: int = 0
 
-    # 関係性・ばけばけ系（Mixer / PersonaBase で利用）
-    relationship_stage: int = 0           # 0〜4（neutral〜engaged など）
+    relationship_stage: int = 0
     relationship_label: str = "neutral"
-    relationship_level: float = 0.0       # 0〜100（長期的な深さ）
-    masking_degree: float = 0.0           # 0〜1（0=素直 / 1=完全に隠す）
+    relationship_level: float = 0.0
+    masking_degree: float = 0.0
 
-    # ★ gpt52用：出力特性（UI/manual_controlsから注入される想定）
-    verbosity: str = "medium"             # low/medium/high
-    reasoning_effort: str = "medium"      # low/medium/high
-
-    # 生の LLM 出力
-    raw_text: str = ""                    # LLM の生返答（JSONそのもの or エラー）
+    raw_text: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @property
     def affection_with_doki(self) -> float:
-        """
-        ドキドキ💓補正後の実効好感度。
-        doki_power: 最大 +0.40 / doki_level: 最大 +0.40（線形）
-        """
         base = float(self.affection or 0.0)
 
         dp = float(self.doki_power or 0.0)
-        dp = 0.0 if dp < 0.0 else (100.0 if dp > 100.0 else dp)
+        dp = 0.0 if dp < 0.0 else 100.0 if dp > 100.0 else dp
 
         try:
             dl = int(self.doki_level)
         except Exception:
             dl = 0
-        dl = 0 if dl < 0 else (4 if dl > 4 else dl)
+        dl = 0 if dl < 0 else 4 if dl > 4 else dl
 
         bonus_from_power = dp / 100.0 * 0.4
         bonus_from_level = (dl / 4.0) * 0.4
@@ -112,24 +105,10 @@ class LongTermEmotion:
         return lt
 
 
-# ==============================
-# EmotionAI 本体
-# ==============================
-
 class EmotionAI:
-    """
-    ComposerAI の最終返答と MemoryAI の記憶コンテキスト・記憶レコードから、
-    キャラクターの感情状態（短期・長期）を推定するクラス。
-    """
-
-    def __init__(
-        self,
-        llm_manager: LLMManager,
-        model_name: str = "gpt51",
-    ) -> None:
+    def __init__(self, llm_manager: LLMManager, model_name: str = "gpt51") -> None:
         self.llm_manager = llm_manager
         self.model_name = model_name
-
         self.long_term: LongTermEmotion = LongTermEmotion()
         self.last_short_result: Optional[EmotionResult] = None
         self._selectors = get_default_selectors()
@@ -149,8 +128,6 @@ class EmotionAI:
 
 必ず **JSON オブジェクトのみ** を出力してください。
 説明文やコメント、日本語の文章などは一切書かないでください。
-
-JSON 形式は以下です：
 
 {
   "mode": "normal" | "erotic" | "debate",
@@ -177,24 +154,13 @@ JSON 形式は以下です：
             desc_lines.append("\n=== Memory context (long-term / background) ===")
             desc_lines.append(memory_context)
 
-        user_prompt = "\n".join(desc_lines)
-
         return [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": "\n".join(desc_lines)},
         ]
 
-    def analyze(
-        self,
-        composer: Dict[str, Any],
-        memory_context: str = "",
-        user_text: str = "",
-    ) -> EmotionResult:
-        messages = self._build_messages(
-            composer=composer,
-            memory_context=memory_context,
-            user_text=user_text or "",
-        )
+    def analyze(self, composer: Dict[str, Any], memory_context: str = "", user_text: str = "") -> EmotionResult:
+        messages = self._build_messages(composer=composer, memory_context=memory_context, user_text=user_text or "")
 
         try:
             raw = self.llm_manager.call_model(
@@ -203,7 +169,6 @@ JSON 形式は以下です：
                 temperature=0.1,
                 max_completion_tokens=320,
             )
-
             text = raw[0] if isinstance(raw, tuple) else raw
             if not isinstance(text, str):
                 text = "" if text is None else str(text)
@@ -211,47 +176,27 @@ JSON 形式は以下です：
             data = json.loads(text)
 
             res = EmotionResult(
-                mode=str(data.get("mode", "normal")),
-                affection=float(data.get("affection", 0.0)),
-                arousal=float(data.get("arousal", 0.0)),
-                tension=float(data.get("tension", 0.0)),
-                anger=float(data.get("anger", 0.0)),
-                sadness=float(data.get("sadness", 0.0)),
-                excitement=float(data.get("excitement", 0.0)),
+                mode=str(data.get("mode", "normal") or "normal"),
+                affection=_clamp01(data.get("affection", 0.0)),
+                arousal=_clamp01(data.get("arousal", 0.0)),
+                tension=_clamp01(data.get("tension", 0.0)),
+                anger=_clamp01(data.get("anger", 0.0)),
+                sadness=_clamp01(data.get("sadness", 0.0)),
+                excitement=_clamp01(data.get("excitement", 0.0)),
                 raw_text=text,
             )
             self.last_short_result = res
             return res
 
         except Exception as e:
-            err = EmotionResult(
-                mode="normal",
-                raw_text=f"[EmotionAI short-term error] {e}",
-            )
+            err = EmotionResult(mode="normal", raw_text=f"[EmotionAI short-term error] {e}")
             self.last_short_result = err
             return err
 
     def _build_long_term_messages(self, memory_records: List[Any]) -> List[Dict[str, str]]:
         system_prompt = """
 あなたは「長期感情解析専用 AI」です。
-
-以下に、キャラクターに関する重要な記憶の一覧があります。
-それぞれの記憶は、そのキャラクターの人生や対人関係に影響を与えています。
-
-仕事は以下です：
-
-1. 記憶から「世界全体をどう感じているか」を推定し、
-   global_mood として 0.0〜1.0 の数値で表してください。
-   例: hope, loneliness, despair, calmness など（ラベルは自由ですが英単語で）
-
-2. 記憶から「特定の人物に対してどのような感情を抱いているか」を推定し、
-   relations として 0.0〜1.0 の数値で表してください。
-   - キーは短い英語ID（例: "traveler", "black_knight", "priestess" など）。
-   - 各人物について、以下のフィールドを出力してください：
-       affection, trust, anger, fear, sadness, jealousy, attraction
-
-必ず **次の形式の JSON オブジェクトのみ** を出力してください。
-説明文、日本語、コメントは一切書かないでください。
+必ず **次の形式の JSON オブジェクトのみ** を出力してください（説明文は禁止）。
 
 {
   "global_mood": { ... },
@@ -286,7 +231,6 @@ JSON 形式は以下です：
             imp = importance if importance is not None else "?"
             tag_str = ", ".join(tags) if tags else ""
             rid = round_id if round_id is not None else "?"
-
             lines.append(f"- #{idx} (round={rid}, importance={imp}, tags=[{tag_str}]): {summary}")
 
         return [
@@ -297,17 +241,11 @@ JSON 形式は以下です：
     def _smooth(self, old: float, new: float, alpha: float = 0.3) -> float:
         return float(old) * (1.0 - alpha) + float(new) * alpha
 
-    def update_long_term(
-        self,
-        memory_records: List[Any],
-        current_round: int = 0,
-        alpha: float = 0.3,
-    ) -> LongTermEmotion:
+    def update_long_term(self, memory_records: List[Any], current_round: int = 0, alpha: float = 0.3) -> LongTermEmotion:
         if not memory_records:
             return self.long_term
 
         messages = self._build_long_term_messages(memory_records)
-
         try:
             raw = self.llm_manager.call_model(
                 model_name=self.model_name,
@@ -315,7 +253,6 @@ JSON 形式は以下です：
                 temperature=0.1,
                 max_completion_tokens=512,
             )
-
             text = raw[0] if isinstance(raw, tuple) else raw
             if not isinstance(text, str):
                 text = "" if text is None else str(text)
@@ -326,18 +263,17 @@ JSON 形式は以下です：
             merged = LongTermEmotion()
             merged.last_updated_round = current_round or self.long_term.last_updated_round
 
-            # global_mood
             all_mood_keys = set(self.long_term.global_mood.keys()) | set(parsed.global_mood.keys())
             for key in all_mood_keys:
                 old_val = self.long_term.global_mood.get(key, 0.0)
                 new_val = parsed.global_mood.get(key, 0.0)
                 merged.global_mood[key] = self._smooth(old_val, new_val, alpha=alpha)
 
-            # relations
             all_rel_keys = set(self.long_term.relations.keys()) | set(parsed.relations.keys())
             for rel_name in all_rel_keys:
                 old_rel = self.long_term.relations.get(rel_name, RelationEmotion())
                 new_rel = parsed.relations.get(rel_name, RelationEmotion())
+
                 merged.relations[rel_name] = RelationEmotion(
                     affection=self._smooth(old_rel.affection, new_rel.affection, alpha=alpha),
                     trust=self._smooth(old_rel.trust, new_rel.trust, alpha=alpha),
@@ -377,27 +313,16 @@ JSON 形式は以下です：
 
         def mix(short_val: float, long_val: float) -> float:
             v = float(short_val) * 1.0 + float(long_val) * 0.2
-            if v < 0.0:
-                return 0.0
-            if v > 1.0:
-                return 1.0
-            return v
-
-        affection  = mix(emotion.affection,  max_affection)
-        arousal    = mix(emotion.arousal,    max_attraction)
-        tension    = mix(emotion.tension,    0.0)
-        anger      = mix(emotion.anger,      max_anger)
-        sadness    = mix(emotion.sadness,    0.0)
-        excitement = mix(emotion.excitement, 0.0)
+            return _clamp01(v)
 
         signal = JudgeSignal(
             short_mode=emotion.mode or "normal",
-            affection=affection,
-            arousal=arousal,
-            tension=tension,
-            anger=anger,
-            sadness=sadness,
-            excitement=excitement,
+            affection=mix(emotion.affection, max_affection),
+            arousal=mix(emotion.arousal, max_attraction),
+            tension=mix(emotion.tension, 0.0),
+            anger=mix(emotion.anger, max_anger),
+            sadness=mix(emotion.sadness, 0.0),
+            excitement=mix(emotion.excitement, 0.0),
         )
 
         for selector in self._selectors:
